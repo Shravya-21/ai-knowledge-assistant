@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from typing import List, Dict
 from services.llm_service import get_llm_provider
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from services.document_service import extract_text_from_pdf
+from services.document_service import extract_text_from_pdf, chunk_text
 
 app = FastAPI(title="AI Knowledge Assistant API")
 
@@ -42,6 +42,7 @@ async def upload_document(file: UploadFile = File(...)):
 
     try:
         result = extract_text_from_pdf(file_bytes)
+        chunks = chunk_text(result["text"], chunk_size=500, overlap=100)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read PDF: {str(e)}")
 
@@ -49,5 +50,6 @@ async def upload_document(file: UploadFile = File(...)):
         "filename": file.filename,
         "page_count": result["page_count"],
         "char_count": result["char_count"],
-        "preview": result["text"][:500],  # Return first 500 chars to keep response readable
+        "total_chunks": len(chunks),
+        "sample_chunks": chunks[:2],
     }
