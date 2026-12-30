@@ -2,6 +2,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import List, Dict
 from dotenv import load_dotenv
+from openai import OpenAI
 
 load_dotenv()
 
@@ -28,10 +29,49 @@ class MockLLMProvider(LLMProvider):
             },
         }
 
+# 3. Groq Provider (OpenAI-compatible free tier)
+class GroqLLMProvider(LLMProvider):
+    def __init__(self):
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise RuntimeError("GROQ_API_KEY is missing in backend/.env")
 
-# 3. The Factory (reads .env and returns the active provider)
+        self.model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+        self.client = OpenAI(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=api_key,
+        )
+
+    def generate_text(self, messages: List[Dict[str, str]], system_prompt: str = "") -> Dict:
+        full_messages = []
+        if system_prompt:
+            full_messages.append({"role": "system", "content": system_prompt})
+        full_messages.extend(messages)
+
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=full_messages,
+            temperature=0.1,
+        )
+
+        usage = response.usage
+        return {
+            "provider": "groq",
+            "model": self.model,
+            "reply": response.choices[0].message.content,
+            "usage": {
+                "prompt_tokens": usage.prompt_tokens if usage else 0,
+                "completion_tokens": usage.completion_tokens if usage else 0,
+                "total_tokens": usage.total_tokens if usage else 0,
+            },
+        }
+
+
+# 4. The Factory (reads .env and returns the active provider)
 def get_llm_provider() -> LLMProvider:
     provider_name = os.getenv("LLM_PROVIDER", "mock").lower()
     if provider_name == "mock":
         return MockLLMProvider()
+    if provider_name == "groq":
+        return GroqLLMProvider()
     raise ValueError(f"Unsupported LLM_PROVIDER: {provider_name}")
