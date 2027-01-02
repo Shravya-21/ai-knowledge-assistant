@@ -2,6 +2,7 @@ import os
 from typing import List, Dict
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from pydantic import BaseModel
+from fastapi.middleware.cors import CORSMiddleware
 
 from services.llm_service import get_llm_provider
 from services.document_service import extract_text_from_pdf, chunk_text
@@ -17,6 +18,17 @@ from services.db_service import (
 from services.embedding_service import embed_text, embed_texts
 
 app = FastAPI(title="AI Knowledge Assistant API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class AskRequest(BaseModel):
@@ -143,3 +155,15 @@ def ask_question(request: AskRequest):
         "usage": llm_result["usage"],
         "matched_chunks": matched_chunks,
     }
+
+@app.get("/api/documents")
+def get_documents():
+    return {"documents": list_documents()}
+
+
+@app.delete("/api/documents/{document_id}")
+def remove_document(document_id: int):
+    deleted = delete_document(document_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"deleted": True, "document_id": document_id}

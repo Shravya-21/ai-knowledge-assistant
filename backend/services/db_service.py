@@ -162,3 +162,49 @@ def search_similar_chunks(
                 }
             )
     return results
+
+def list_documents() -> list[dict]:
+    """Return all uploaded documents with their chunk counts."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    d.id,
+                    d.filename,
+                    d.page_count,
+                    d.char_count,
+                    d.created_at,
+                    COUNT(c.id) AS total_chunks
+                FROM documents d
+                LEFT JOIN document_chunks c ON c.document_id = d.id
+                GROUP BY d.id
+                ORDER BY d.created_at DESC;
+                """
+            )
+            rows = cur.fetchall()
+
+    return [
+        {
+            "id": row[0],
+            "filename": row[1],
+            "page_count": row[2],
+            "char_count": row[3],
+            "created_at": row[4].isoformat() if row[4] else None,
+            "total_chunks": row[5],
+        }
+        for row in rows
+    ]
+
+
+def delete_document(document_id: int) -> bool:
+    """Delete a document (and its chunks via ON DELETE CASCADE). Returns True if deleted."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM documents WHERE id = %s RETURNING id;",
+                (document_id,),
+            )
+            deleted = cur.fetchone() is not None
+        conn.commit()
+    return deleted
