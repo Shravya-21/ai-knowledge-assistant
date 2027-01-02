@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
+EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "768"))
 
 
 def get_connection():
@@ -13,10 +14,59 @@ def get_connection():
     return psycopg.connect(DATABASE_URL)
 
 
+def _to_pgvector(values: list[float]) -> str:
+    """Format a Python float list as a pgvector literal string."""
+    return "[" + ",".join(str(float(v)) for v in values) + "]"
+
+
+def init_db() -> None:
+    """Create pgvector extension, tables, and cosine HNSW index if needed."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                    id SERIAL PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    page_count INT NOT NULL,
+                    char_count INT NOT NULL,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS document_chunks (
+                    id SERIAL PRIMARY KEY,
+                    document_id INT REFERENCES documents(id) ON DELETE CASCADE,
+                    chunk_index INT NOT NULL,
+                    char_count INT NOT NULL,
+                    content TEXT NOT NULL,
+                    embedding vector({EMBEDDING_DIMENSIONS})
+                );
+                """
+            )
+            # If the table already existed before adding embeddings:
+            cur.execute(
+                f"""
+                ALTER TABLE document_chunks
+                ADD COLUMN IF NOT EXISTS embedding vector({EMBEDDING_DIMENSIONS});
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS document_chunks_embedding_hnsw_idx
+                ON document_chunks USING hnsw (embedding vector_cosine_ops);
+                """
+            )
+        conn.commit()
+
+
 def save_document_with_chunks(
     filename: str, page_count: int, char_count: int, chunks: list[dict]
 ) -> int:
-    """Save document metadata and its chunks to PostgreSQL, returning document_id."""
+    """Save document metadata, chunks, and optional embeddings to PostgreSQL."""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -31,11 +81,18 @@ def save_document_with_chunks(
 
             cur.executemany(
                 """
-                INSERT INTO document_chunks (document_id, chunk_index, char_count, content)
-                VALUES (%s, %s, %s, %s);
+                INSERT INTO document_chunks
+                    (document_id, chunk_index, char_count, content, embedding)
+                VALUES (%s, %s, %s, %s, %s::vector);
                 """,
                 [
-                    (document_id, c["chunk_index"], c["char_count"], c["content"])
+                    (
+                        document_id,
+                        c["chunk_index"],
+                        c["char_count"],
+                        c["content"],
+                        _to_pgvector(c["embedding"]) if c.get("embedding") is not None else None,
+                    )
                     for c in chunks
                 ],
             )
@@ -67,30 +124,41 @@ def get_all_chunks() -> list[dict]:
     ]
 
 
-def init_db() -> None:
-    """Create the required tables if they do not already exist."""
+def search_similar_chunks(
+    query_embedding: list[float], top_k: int = 2, min_similarity: float = 0.0
+) -> list[dict]:
+    """Find top_k most similar chunks using pgvector cosine distance (<=>)."""
+    vector_literal = _to_pgvector(query_embedding)
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                CREATE TABLE IF NOT EXISTS documents (
-                    id SERIAL PRIMARY KEY,
-                    filename TEXT NOT NULL,
-                    page_count INT NOT NULL,
-                    char_count INT NOT NULL,
-                    created_at TIMESTAMP DEFAULT NOW()
-                );
-                """
+                SELECT
+                    document_id,
+                    chunk_index,
+                    char_count,
+                    content,
+                    1 - (embedding <=> %s::vector) AS similarity_score
+                FROM document_chunks
+                WHERE embedding IS NOT NULL
+                ORDER BY embedding <=> %s::vector ASC
+                LIMIT %s;
+                """,
+                (vector_literal, vector_literal, top_k),
             )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS document_chunks (
-                    id SERIAL PRIMARY KEY,
-                    document_id INT REFERENCES documents(id) ON DELETE CASCADE,
-                    chunk_index INT NOT NULL,
-                    char_count INT NOT NULL,
-                    content TEXT NOT NULL
-                );
-                """
+            rows = cur.fetchall()
+
+    results = []
+    for row in rows:
+        score = float(row[4])
+        if score >= min_similarity:
+            results.append(
+                {
+                    "document_id": row[0],
+                    "chunk_index": row[1],
+                    "char_count": row[2],
+                    "content": row[3],
+                    "similarity_score": round(score, 4),
+                }
             )
-        conn.commit()
+    return results

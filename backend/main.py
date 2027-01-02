@@ -5,9 +5,16 @@ from pydantic import BaseModel
 
 from services.llm_service import get_llm_provider
 from services.document_service import extract_text_from_pdf, chunk_text
-from services.db_service import init_db, save_document_with_chunks, get_all_chunks
 from services.retrieval_service import retrieve_top_chunks
 from services.prompt_templates import build_rag_messages
+
+from services.db_service import (
+    init_db,
+    save_document_with_chunks,
+    get_all_chunks,
+    search_similar_chunks,
+)
+from services.embedding_service import embed_text, embed_texts
 
 app = FastAPI(title="AI Knowledge Assistant API")
 
@@ -15,6 +22,7 @@ app = FastAPI(title="AI Knowledge Assistant API")
 class AskRequest(BaseModel):
     question: str
     top_k: int = 2
+    mode: str = "vector"  # "vector" or "keyword"
 
 
 class ChatRequest(BaseModel):
@@ -62,6 +70,10 @@ async def upload_document(file: UploadFile = File(...)):
     try:
         result = extract_text_from_pdf(file_bytes)
         chunks = chunk_text(result["text"], chunk_size=500, overlap=100)
+        embeddings = embed_texts([c["content"] for c in chunks])
+        for chunk, embedding in zip(chunks, embeddings):
+            chunk["embedding"] = embedding
+
         document_id = save_document_with_chunks(
             file.filename,
             result["page_count"],
@@ -83,14 +95,24 @@ async def upload_document(file: UploadFile = File(...)):
 
 @app.post("/api/ask")
 def ask_question(request: AskRequest):
-    chunks = get_all_chunks()
-    if not chunks:
-        raise HTTPException(
-            status_code=400,
-            detail="No chunks found in the database. Upload a PDF via /api/documents/upload first.",
-        )
-
-    matched_chunks = retrieve_top_chunks(request.question, chunks, top_k=request.top_k)
+    if request.mode == "keyword":
+        chunks = get_all_chunks()
+        if not chunks:
+            raise HTTPException(
+                status_code=400,
+                detail="No chunks found in the database. Upload a PDF via /api/documents/upload first.",
+            )
+        matched_chunks = retrieve_top_chunks(request.question, chunks, top_k=request.top_k)
+    else:
+        try:
+            query_embedding = embed_text(request.question)
+            matched_chunks = search_similar_chunks(
+                query_embedding,
+                top_k=request.top_k,
+                min_similarity=0.3,
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Vector retrieval failed: {str(e)}")
 
     if not matched_chunks:
         return {
